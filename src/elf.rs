@@ -26,7 +26,7 @@
 
 #[cfg(test)]
 use crate::constprop::FnSnapshots;
-use crate::precompile::{self, IdFacts, IdVerdict, LocatedId, RefBytes, Rule};
+use crate::precompile::{self, IdFacts, IdVerdict, LocatedId, RefBytes, RefName, Rule};
 use crate::regions::DataRegion;
 use crate::sbpf::{Code, OP_LDDW, RelocCall, classify_calls, models_alu};
 use crate::syscalls::{Syscall, by_name};
@@ -148,7 +148,7 @@ pub fn scan_elf(
     };
     let ranges = executable_ranges(&elf, bytes.len());
     let regions = data_regions(&elf, bytes);
-    report.located_ids = precompile::locate_ids(&regions, bytes, &rbs);
+    report.located_ids = precompile::locate_ids(&regions, bytes, rbs);
     let is_rel = elf.header.e_type == header::ET_REL;
     let section_off = |shndx: usize| elf.section_headers.get(shndx).map(|s| s.sh_offset as usize);
     let mut facts = vec![IdFacts::default(); report.located_ids.len()];
@@ -403,8 +403,7 @@ pub fn scan_elf(
     }
 
     // PQ constant tables in loaded data, and weak signals in code.
-    let regions = data_regions(&elf, bytes);
-    report.pq_tables = pqtables::find_tables(&regions, &&pqtables::table_forms(), &reachable_lddws);
+    report.pq_tables = pqtables::find_tables(&regions, &pqtables::table_forms(), &reachable_lddws);
     report.keccak_constants_inline = pqtables::keccak_constants_inline(&reachable_lddws);
     report.pq_weak = pqtables::weak_signals(
         codes.iter().flat_map(|c| c.instrs.iter().map(|i| i.imm)),
@@ -415,12 +414,11 @@ pub fn scan_elf(
         .located_ids
         .iter()
         .zip(&facts)
-        .filter(|(id, f)| !id.addresses.is_empty() || f.chunks_seen)
+        .filter(|(id, f)| id.in_file || f.chunks_seen)
         .map(|(id, f)| {
             let rule = precompile::verdict(f, id, &regions);
             IdVerdict {
                 name: id.r.name,
-                vulnerable: id.r.vulnerable,
                 rule,
                 sites: f.sites_for(rule),
                 unknown_argument_sites: f.unknown_argument_sites,
@@ -429,7 +427,7 @@ pub fn scan_elf(
         .collect();
     report.sysvar_compared = verdicts
         .iter()
-        .any(|v| v.name == "instructions_sysvar" && v.rule == Rule::IdCompared);
+        .any(|v| v.name == RefName::InstructionsSysvar && v.rule == Rule::IdCompared);
     report.precompile = verdicts;
 
     Ok(report)

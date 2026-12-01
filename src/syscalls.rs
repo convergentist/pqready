@@ -6,31 +6,8 @@
 //! means its calls are reported as "unresolved static call hashes" or "unknown imports" instead of
 //! being classified, so nothing is silently dropped.
 
+use crate::class::Class;
 use std::collections::HashMap;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Class {
-    /// Elliptic-curve or RSA-style primitive broken by a quantum adversary.
-    QuantumVulnerable,
-    /// May or may not be used for something quantum-vulnerable; needs review.
-    Review,
-    /// Not vulnerable itself, but marks a design that usually is (e.g. Poseidon over BN254 implies
-    /// a BN254 SNARK circuit).
-    Marker,
-    /// Known, irrelevant to PQ.
-    Benign,
-}
-
-impl Class {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Class::QuantumVulnerable => "quantum_vulnerable",
-            Class::Review => "review",
-            Class::Marker => "marker",
-            Class::Benign => "benign",
-        }
-    }
-}
 
 pub struct Syscall {
     pub name: &'static str,

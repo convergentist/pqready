@@ -1,10 +1,14 @@
 //! pqready: census of Solana programs depending on quantum-vulnerable crypto.
 //!
-//!   pqready fetch --rpc http://127.0.0.1:8899 --out data/raw
-//!   pqready scan --raw data/raw --out data/scans/2026-11-03
-//!   pqready scan-one path/to/program.so
+//!   pqready fetch --rpc https://api.mainnet.solana.com --out data/raw
+//!   pqready scan --raw data/raw --out data/scan
+//!   pqready scan-one data/raw/elf/<program>.so
+//!   pqready inspect data/raw/elf/<program>.so 0x15e0 --before 4 --after 30
+//!   pqready profile --raw data/raw --scan data/scan --out data/profile \
+//!       --rpc https://api.mainnet.solana.com --labels labels.csv --sort-by authority_flagged_programs
 
 mod address;
+mod class;
 mod constprop;
 mod elf;
 mod fetch;
@@ -19,10 +23,11 @@ mod syscalls;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use class::Class;
 use precompile::Rule;
 use rayon::prelude::*;
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{
     fs,
@@ -109,7 +114,7 @@ struct DepRow {
     upgradeable: bool,
     kind: &'static str,
     name: String,
-    class: &'static str,
+    class: Class,
     evidence: String,
     count: usize,
     selectors: String,
@@ -223,10 +228,10 @@ fn inspect(path: &Path, address: u64, before: u64, after: u64) -> Result<()> {
     Ok(())
 }
 
-fn class_of(name: &str) -> &'static str {
+fn class_of(name: &str) -> Class {
     syscalls::by_name(name)
-        .map(|s| s.class.as_str())
-        .unwrap_or("unknown")
+        .map(|s| s.class)
+        .unwrap_or(Class::Unknown)
 }
 
 fn scan_one(path: &Path) -> Result<()> {
@@ -245,7 +250,7 @@ fn scan_one(path: &Path) -> Result<()> {
         let ev: Vec<_> = hit.evidence.iter().map(|e| e.as_str()).collect();
         println!(
             "syscall {name:<36} class={:<18} sites={:<4} evidence={} selectors={:?} unknown_selector_sites={} unreachable_sites={}",
-            class_of(name),
+            class_of(name).as_str(),
             hit.count,
             ev.join("+"),
             hit.selectors,
@@ -274,7 +279,7 @@ fn scan_one(path: &Path) -> Result<()> {
     for v in &r.precompile {
         println!(
             "precompile {:<28} rule={:<18} sites={:<4} unknown_argument_sites={}",
-            v.name,
+            v.name.as_str(),
             v.rule.as_str(),
             v.sites,
             v.unknown_argument_sites
@@ -300,6 +305,9 @@ fn scan_all(raw: &Path, out: &Path) -> Result<()> {
             programs.push(p);
         }
     }
+    // Scan each program once, even if programs.csv lists it twice.
+    let mut seen = HashSet::new();
+    programs.retain(|p| seen.insert(p.program_id.clone()));
 
     // Programs are independent: scan them in parallel. `collect` keeps input
     // order, so the CSVs are identical to a sequential run.
@@ -341,19 +349,19 @@ fn elf_path(raw: &Path, p: &fetch::ProgramRow) -> PathBuf {
 }
 
 /// Rows for PQ implementations found by their constant tables (`pqtables`). Lattice tables (ML-DSA,
-/// ML-KEM, Falcon) are `pq_implementation`. Keccak round constants only support such a hit, hence
-/// `marker`. Moduli among immediates are `weak`. `count` is the number of reachable code references
+/// ML-KEM, Falcon) are `PqImplementation`. Keccak round constants only support such a hit, hence
+/// `marker`. Moduli among immediates are `Weak`. `count` is the number of reachable code references
 /// (tables) or occurrences (immediates).
 fn pq_rows<'a>(
     r: &elf::ElfReport,
-    dep: &dyn Fn(&'static str, &str, &'static str, String) -> DepRow,
+    dep: &dyn Fn(&'static str, &str, Class, String) -> DepRow,
 ) -> Vec<DepRow> {
     let mut rows = Vec::new();
     for t in &r.pq_tables {
         let class = if t.scheme == "keccak-f1600" {
-            "marker"
+            Class::Marker
         } else {
-            "pq_implementation"
+            Class::PqImplementation
         };
         let evidence = format!(
             "table {} at {:#x}, windows {}/{}",
@@ -371,13 +379,13 @@ fn pq_rows<'a>(
         );
         rows.push(DepRow {
             count: r.keccak_constants_inline,
-            ..dep("pq_table", "keccak-f1600", "marker", evidence)
+            ..dep("pq_table", "keccak-f1600", Class::Marker, evidence)
         });
     }
     for (name, n) in &r.pq_weak {
         rows.push(DepRow {
             count: *n,
-            ..dep("pq_table", name, "weak", "immediates".into())
+            ..dep("pq_table", name, Class::Weak, "immediates".into())
         });
     }
     rows
@@ -444,12 +452,10 @@ fn scan_program(
             for (name, hit) in &r.syscalls {
                 let class = class_of(name);
                 match class {
-                    "quantum_vulnerable" => s.vulnerable_syscalls += 1,
-                    "unknown" => unknown.push(name.clone()),
-                    _ => {}
-                }
-                if class == "benign" {
-                    continue;
+                    Class::QuantumVulnerable => s.vulnerable_syscalls += 1,
+                    Class::Unknown => unknown.push(name.clone()),
+                    Class::Benign => continue,
+                    _ => (),
                 }
                 let evidence = hit
                     .evidence
@@ -475,18 +481,20 @@ fn scan_program(
 
             for v in &r.precompile {
                 let class = precompile::precompile_class(v, r.sysvar_compared);
-                if class == "quantum_vulnerable" {
+                if class == Class::QuantumVulnerable {
                     s.vulnerable_precompile_refs += 1;
                 }
                 let mut evidence = v.rule.as_str().to_string();
-                if class == "quantum_vulnerable" && v.rule == Rule::IdCompared && r.sysvar_compared
+                if class == Class::QuantumVulnerable
+                    && v.rule == Rule::IdCompared
+                    && r.sysvar_compared
                 {
                     evidence.push_str("+sysvar_compared");
                 }
                 deps.push(DepRow {
                     count: v.sites,
                     unknown_argument_sites: v.unknown_argument_sites,
-                    ..dep("precompile_ref", v.name, class, evidence)
+                    ..dep("precompile_ref", v.name.as_str(), class, evidence)
                 });
             }
         }

@@ -23,9 +23,11 @@
 //!
 //! Input CSVs are read by header name, so extra columns are ignored.
 
+use crate::class::Class;
 use crate::{address, fetch, identity};
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
+use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -41,14 +43,12 @@ pub struct ProfileOpts {
     pub sort_by: Option<String>,
 }
 
-const FLAGGING_CLASSES: [&str; 3] = ["quantum_vulnerable", "review", "pq_implementation"];
-
 /// One dependencies.csv row, by header name.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Dependency {
     pub kind: String,
     pub name: String,
-    pub class: String,
+    pub class: Class,
     pub evidence: String,
     pub selectors: Vec<u64>,
 }
@@ -194,20 +194,32 @@ fn read_csv(path: &Path) -> Result<Vec<BTreeMap<String, String>>> {
         .collect()
 }
 
+/// The dependencies.csv columns that profile reads. Other columns are ignored.
+#[derive(Deserialize)]
+struct DependencyRow {
+    program_id: String,
+    kind: String,
+    name: String,
+    class: Class,
+    evidence: String,
+    selectors: String,
+}
+
 fn read_dependencies(scan: &Path) -> Result<BTreeMap<String, Vec<Dependency>>> {
+    let path = scan.join("dependencies.csv");
     let mut out: BTreeMap<String, Vec<Dependency>> = BTreeMap::new();
-    for row in read_csv(&scan.join("dependencies.csv"))? {
-        let get = |k: &str| row.get(k).cloned().unwrap_or_default();
-        let selectors = get("selectors")
-            .split(';')
-            .filter_map(|s| s.trim().parse().ok())
-            .collect();
-        out.entry(get("program_id")).or_default().push(Dependency {
-            kind: get("kind"),
-            name: get("name"),
-            class: get("class"),
-            evidence: get("evidence"),
-            selectors,
+    for row in csv::Reader::from_path(&path)?.deserialize::<DependencyRow>() {
+        let r = row.with_context(|| format!("reading {}", path.display()))?;
+        out.entry(r.program_id).or_default().push(Dependency {
+            kind: r.kind,
+            name: r.name,
+            class: r.class,
+            evidence: r.evidence,
+            selectors: r
+                .selectors
+                .split(';')
+                .filter_map(|s| s.trim().parse().ok())
+                .collect(),
         });
     }
     Ok(out)
@@ -343,10 +355,7 @@ pub fn run(o: &ProfileOpts) -> Result<()> {
     let deps = read_dependencies(&o.scan)?;
     let flagged: Vec<String> = deps
         .iter()
-        .filter(|(_, ds)| {
-            ds.iter()
-                .any(|d| FLAGGING_CLASSES.contains(&d.class.as_str()))
-        })
+        .filter(|(_, ds)| ds.iter().any(|d| d.class.flags_program()))
         .map(|(p, _)| p.clone())
         .collect();
     let flagged_set: BTreeSet<&str> = flagged.iter().map(|s| s.as_str()).collect();
@@ -452,15 +461,15 @@ pub fn run(o: &ProfileOpts) -> Result<()> {
         } else {
             (String::new(), "")
         };
-        let classes: BTreeSet<&str> = ds
+        let classes: BTreeSet<Class> = ds
             .iter()
-            .map(|d| d.class.as_str())
-            .filter(|c| FLAGGING_CLASSES.contains(c))
+            .map(|d| d.class)
+            .filter(|c| c.flags_program())
             .collect();
         let role_set: BTreeSet<String> = ds.iter().flat_map(roles).collect();
         let pq: BTreeSet<String> = ds
             .iter()
-            .filter(|d| d.kind == "pq_table" && d.class != "weak")
+            .filter(|d| d.kind == "pq_table" && d.class != Class::Weak)
             .map(|d| format!("{} [{}]", d.name, d.evidence))
             .collect();
         let authority = prog
@@ -500,7 +509,11 @@ pub fn run(o: &ProfileOpts) -> Result<()> {
             id.idl_address,
             idl.url,
             id.idl_error,
-            classes.into_iter().collect::<Vec<_>>().join(";"),
+            classes
+                .iter()
+                .map(|c| c.as_str())
+                .collect::<Vec<_>>()
+                .join(";"),
             uses(&role_set).into_iter().collect::<Vec<_>>().join(";"),
             role_set.into_iter().collect::<Vec<_>>().join(";"),
             pq.into_iter().collect::<Vec<_>>().join(";"),
@@ -616,9 +629,9 @@ mod tests {
         Dependency {
             kind: kind.into(),
             name: name.into(),
+            class: Class::QuantumVulnerable,
             evidence: "e".into(),
             selectors: selectors.to_vec(),
-            ..Default::default()
         }
     }
 

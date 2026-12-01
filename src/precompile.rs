@@ -1,22 +1,45 @@
 //! Locator of programs that verify signatures through precompiles
 
 use crate::{
+    class::Class,
     constprop::{ConstSet, FnSnapshots, Val},
     keys,
     regions::DataRegion,
     sbpf::Call,
 };
 use memchr::memmem;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 const MIN_KEY_LIST_RUN: usize = 20;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RefName {
+    Ed25519Precompile,
+    Secp256k1Precompile,
+    Secp256r1Precompile,
+    ZkElgamalProofProgram,
+    InstructionsSysvar,
+}
+
+impl RefName {
+    /// The `name` column in dependencies.csv.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RefName::Ed25519Precompile => "ed25519_precompile",
+            RefName::Secp256k1Precompile => "secp256k1_precompile",
+            RefName::Secp256r1Precompile => "secp256r1_precompile",
+            RefName::ZkElgamalProofProgram => "zk_elgamal_proof_program",
+            RefName::InstructionsSysvar => "instructions_sysvar",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Ref {
     pub id: &'static str,
-    pub name: &'static str,
-    /// true if referencing it implies a quantum-relevant dependency on its own.
-    pub vulnerable: bool,
+    pub name: RefName,
 }
 
 /// Precompiles can't be called through CPI. A program depends on one by inspecting the
@@ -26,28 +49,23 @@ pub struct Ref {
 pub static REFS: &[Ref] = &[
     Ref {
         id: "Ed25519SigVerify111111111111111111111111111",
-        name: "ed25519_precompile",
-        vulnerable: true,
+        name: RefName::Ed25519Precompile,
     },
     Ref {
         id: "KeccakSecp256k11111111111111111111111111111",
-        name: "secp256k1_precompile",
-        vulnerable: true,
+        name: RefName::Secp256k1Precompile,
     },
     Ref {
         id: "Secp256r1SigVerify1111111111111111111111111",
-        name: "secp256r1_precompile",
-        vulnerable: true,
+        name: RefName::Secp256r1Precompile,
     },
     Ref {
         id: "ZkE1Gama1Proof11111111111111111111111111111",
-        name: "zk_elgamal_proof_program",
-        vulnerable: true,
+        name: RefName::ZkElgamalProofProgram,
     },
     Ref {
         id: "Sysvar1nstructions1111111111111111111111111",
-        name: "instructions_sysvar",
-        vulnerable: false,
+        name: RefName::InstructionsSysvar,
     },
 ];
 
@@ -396,42 +414,19 @@ pub fn verdict(facts: &IdFacts, id: &LocatedId, regions: &[DataRegion<'_>]) -> R
 /// One row per located ID, for ElfReport.
 #[derive(Debug, Clone)]
 pub struct IdVerdict {
-    pub name: &'static str, // from RefBytes.r
-    pub vulnerable: bool,
+    pub name: RefName, // from RefBytes.r
     pub rule: Rule,
     pub sites: usize, // the sites behind `rule`
     pub unknown_argument_sites: usize,
 }
 
-pub fn precompile_class(v: &IdVerdict, sysvar_compared: bool) -> &'static str {
-    if !v.vulnerable {
-        return "marker";
-    }
-    match v.rule {
-        Rule::IdCompared => {
-            if v.name == "ed25519_precompile"
-                || v.name == "secp256k1_precompile"
-                || v.name == "secp256r1_precompile"
-            {
-                if sysvar_compared {
-                    "quantum_vulnerable"
-                } else {
-                    "review"
-                }
-            } else if v.name == "zk_elgamal_proof_program" {
-                "quantum_vulnerable"
-            } else {
-                "marker"
-            }
-        }
-        Rule::IdPassed | Rule::Referenced => {
-            if v.name == "instructions_sysvar" {
-                "marker"
-            } else {
-                "review"
-            }
-        }
-        _ => "marker",
+pub fn precompile_class(v: &IdVerdict, sysvar_compared: bool) -> Class {
+    match (v.name, v.rule) {
+        (RefName::InstructionsSysvar, _) => Class::Marker,
+        (RefName::ZkElgamalProofProgram, Rule::IdCompared) => Class::QuantumVulnerable,
+        (_, Rule::IdCompared) if sysvar_compared => Class::QuantumVulnerable,
+        (_, Rule::IdCompared | Rule::IdPassed | Rule::Referenced) => Class::Review,
+        (_, Rule::KeyList | Rule::BytesUnreferenced) => Class::Marker,
     }
 }
 
@@ -457,7 +452,7 @@ mod tests {
         blob.extend_from_slice(&[0u8; 7]);
         let hits = find_refs(&blob, &ns);
         assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].0.name, "secp256r1_precompile");
+        assert_eq!(hits[0].0.name, RefName::Secp256r1Precompile);
     }
 
     /// A file of `len` filler bytes with the given IDs written at the given offsets.
@@ -614,7 +609,7 @@ mod tests {
                     l.chunks[k],
                     i64::from_le_bytes(word),
                     "{} chunk {k}",
-                    l.r.name
+                    l.r.name.as_str()
                 );
             }
         }
