@@ -1,7 +1,7 @@
 //! Locator of programs that verify signatures through precompiles
 
 use crate::{
-    class::Class,
+    class::Confidence,
     constprop::{ConstSet, FnSnapshots, Val},
     keys,
     regions::DataRegion,
@@ -420,13 +420,15 @@ pub struct IdVerdict {
     pub unknown_argument_sites: usize,
 }
 
-pub fn precompile_class(v: &IdVerdict, sysvar_compared: bool) -> Class {
+/// The confidence of a precompile ID's row in vulnerable.csv, or None when its rule shows the ID is
+/// present but not used (key lists, unreferenced bytes).
+pub fn confidence(v: &IdVerdict, sysvar_compared: bool) -> Option<Confidence> {
     match (v.name, v.rule) {
-        (RefName::InstructionsSysvar, _) => Class::Marker,
-        (RefName::ZkElgamalProofProgram, Rule::IdCompared) => Class::QuantumVulnerable,
-        (_, Rule::IdCompared) if sysvar_compared => Class::QuantumVulnerable,
-        (_, Rule::IdCompared | Rule::IdPassed | Rule::Referenced) => Class::Review,
-        (_, Rule::KeyList | Rule::BytesUnreferenced) => Class::Marker,
+        (_, Rule::KeyList | Rule::BytesUnreferenced) => None,
+        (RefName::InstructionsSysvar, _) => Some(Confidence::Weak),
+        (RefName::ZkElgamalProofProgram, Rule::IdCompared) => Some(Confidence::Confirmed),
+        (_, Rule::IdCompared) if sysvar_compared => Some(Confidence::Confirmed),
+        (_, Rule::IdCompared | Rule::IdPassed | Rule::Referenced) => Some(Confidence::Review),
     }
 }
 

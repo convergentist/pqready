@@ -30,12 +30,13 @@ Node requirement: `--account-index program-id`, otherwise `getProgramAccounts` o
 
 ## Outputs
 
-- `data/raw/programs.csv`: program ID, loader, ProgramData address, deploy slot, `upgradeable`, upgrade authority, status (deployed/closed/retracted/finalized), ELF length and SHA-256, fetch slot.
-- `data/raw/elf/<program-id>.so`: the ELFs.
-- `dependencies.csv`: one row per program & dependency: kind (`syscall` / `precompile_ref` / `pq_table`), name, class (`quantum_vulnerable` / `review` / `pq_implementation` / `marker` / `weak` / `unknown`), evidence (for precompile IDs, the rule: `id_compared`, `id_passed`, `referenced`, `key_list` or `bytes_unreferenced`, with `+sysvar_compared` on counted rows), count, selectors (curve IDs or BN254 operations from r1), and sites the analysis couldn't decide: `unknown_selector_sites`, `unknown_argument_sites`, `unreachable_sites`.
-- `scan_summary.csv`: one row per program: parse status and notes (e.g. dynamic tables read from section headers), counts of vulnerable syscalls and precompile IDs, unresolved static-call hashes, indirect calls, unknown imports.
-- `profile.csv`: one row per flagged program (`quantum_vulnerable`, `review` or `pq_implementation`): name and source links from security.txt or the on-chain IDL, crypto roles and coarse uses, PQ tables, upgrade authority and its kind (`key` / `pda`), how many programs that authority controls and how many are flagged, plus any `--labels`, `--reviews` and `--activity` columns.
-- `authorities.csv`: one row per upgrade authority over all programs: kind, programs controlled, flagged programs controlled, and labels matched by authority.
+- `raw/programs.csv`: program ID, loader version, ProgramData address, deploy slot, `upgradeable`, upgrade authority, status (deployed/closed/retracted/finalized), ELF length and SHA-256, fetch slot.
+- `raw/elf/<program-id>.so`: the ELFs.
+- `scan/scan_summary.csv`: one row per program: parse status and notes, the strongest confidence of its quantum-vulnerable and post-quantum evidence (`vulnerable`, `post_quantum`), whether it compares the Instructions sysvar, vulnerable precompile IDs present but unused (with the rule that says so), Keccak constants, unresolved static-call hashes, indirect calls, unknown imports.
+- `scan/vulnerable.csv`: one row per piece of evidence for quantum-vulnerable crypto: kind (`syscall`, `precompile_ref`, `inline_pieces`), name, confidence (`confirmed`, `review`, `weak`), how it was found (relocation, static call, or the precompile rule), count, selectors (curve IDs or BN254 operations), sites the analysis couldn't decide (`unknown_selector_sites`, `unknown_argument_sites`, `unreachable_sites`), and the inline pieces matched.
+- `scan/pq.csv`: one row per piece of evidence for a post-quantum implementation: kind (`table` in data, `constant` as an immediate), scheme (ML-DSA, ML-KEM, FN-DSA, or the constant's name), confidence (`confirmed` for tables, `weak` for constants); for tables, the stored form, address, windows matched and reachable code references; for constants, the value and how often it occurs.
+- `profile/profile.csv`: one row per program with confirmed or review-level vulnerable evidence, or a confirmed PQ implementation: name and source links from security.txt or the on-chain IDL, `vulnerable` and `post_quantum` confidence, crypto roles and coarse uses, PQ implementations found, upgrade authority and its kind (`key` / `pda`), how many programs that authority controls and how many are profiled, plus any `--labels`, `--reviews` and `--activity` columns.
+- `profile/authorities.csv`: one row per upgrade authority over all programs: kind, programs controlled, profiled programs controlled, and labels matched by authority.
 
 ## Inputs
 

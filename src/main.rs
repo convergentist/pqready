@@ -2,8 +2,8 @@
 //!
 //!   pqready fetch --rpc https://api.mainnet.solana.com --out data/raw
 //!   pqready scan --raw data/raw --out data/scan
-//!   pqready scan-one data/raw/elf/<program>.so
-//!   pqready inspect data/raw/elf/<program>.so 0x15e0 --before 4 --after 30
+//!   pqready scan-one data/raw/elf/<program-id>.so
+//!   pqready inspect data/raw/elf/<program-id>.so 0x15e0 --before 4 --after 30
 //!   pqready profile --raw data/raw --scan data/scan --out data/profile \
 //!       --rpc https://api.mainnet.solana.com --labels labels.csv --sort-by authority_flagged_programs
 
@@ -23,8 +23,9 @@ mod syscalls;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use class::Class;
-use precompile::Rule;
+use class::{Class, Confidence};
+use fetch::LoaderVersion;
+use precompile::RefName;
 use rayon::prelude::*;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -33,6 +34,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
+use syscalls::{Indication, Syscall};
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -107,38 +109,77 @@ enum Cmd {
     },
 }
 
+/// One piece of evidence for quantum-vulnerable crypto, in vulnerable.csv.
 #[derive(Serialize)]
-struct DepRow {
+struct VulnerableRow {
     program_id: String,
-    loader: String,
-    upgradeable: bool,
+    /// "syscall", "precompile_ref" or "inline_pieces".
     kind: &'static str,
+    /// Syscall or ID name.
     name: String,
+    /// QuantumVulnerable, or Unknown for syscalls missing from the table.
     class: Class,
+    confidence: Confidence,
+    /// How it was found: "relocation", "static_call", ..., or the precompile rule.
     evidence: String,
+    /// Call sites, rule sites, or pieces seen.
     count: usize,
+    /// Constant r1 values at the call sites, ';'-separated.
     selectors: String,
     unknown_selector_sites: usize,
-    unreachable_sites: usize,
     unknown_argument_sites: usize,
+    unreachable_sites: usize,
+    /// Inline pieces seen, in hex, ';'-separated.
+    matched: String,
+}
+
+/// One piece of evidence for a post-quantum implementation, in pq.csv.
+#[derive(Serialize)]
+struct PqRow {
+    program_id: String,
+    /// "table" (found in data) or "constant" (an immediate).
+    kind: &'static str,
+    /// "ml-dsa", "ml-kem", "fn-dsa", or a constant's name.
+    scheme: String,
+    class: Class,
+    confidence: Confidence,
+    /// Tables: the stored form.
+    form: Option<String>,
+    /// Tables: the virtual address, in hex.
+    address: Option<String>,
+    windows_matched: Option<usize>,
+    windows_tried: Option<usize>,
+    /// Tables: reachable code references.
+    code_refs: Option<usize>,
+    /// Constants: the value, in hex.
+    matched: Option<String>,
+    /// Constants: immediates found.
+    count: Option<usize>,
 }
 
 #[derive(Serialize)]
 struct SummaryRow {
     program_id: String,
-    loader: String,
+    loader: LoaderVersion,
     upgradeable: bool,
     e_machine: Option<u16>,
     e_flags: Option<u32>,
     parse_ok: bool,
     error: String,
-    vulnerable_syscalls: usize,
-    vulnerable_precompile_refs: usize,
+    parse_note: String,
+    /// Strongest confidence among the program's quantum-vulnerable rows.
+    vulnerable: Option<Confidence>,
+    /// Strongest confidence among its PQ implementation rows.
+    post_quantum: Option<Confidence>,
+    instructions_sysvar_compared: bool,
+    /// Vulnerable IDs present but not used, as "name:rule", ';'-separated.
+    precompile_ids_unused: String,
+    keccak_table: bool,
+    keccak_constants_inline: usize,
     unresolved_static_hashes: usize,
     indirect_calls: usize,
     roots_found: bool,
     unknown_imports: String,
-    parse_note: String,
 }
 
 fn main() -> Result<()> {
@@ -228,17 +269,17 @@ fn inspect(path: &Path, address: u64, before: u64, after: u64) -> Result<()> {
     Ok(())
 }
 
-fn class_of(name: &str) -> Class {
-    syscalls::by_name(name)
-        .map(|s| s.class)
-        .unwrap_or(Class::Unknown)
-}
-
 fn scan_one(path: &Path) -> Result<()> {
     let bytes = fs::read(path).with_context(|| path.display().to_string())?;
     let table = syscalls::hash_table();
-    let rbs = precompile::decoded_refs();
-    let r = elf::scan_elf(&bytes, &table, &rbs)?;
+    let refs = precompile::decoded_refs();
+    let r = elf::scan_elf(&bytes, &table, &refs)?;
+    // The row builders take a program; outside a scan, the file stem stands in for its ID.
+    let program_id = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+
     println!(
         "e_machine={} e_flags={:#x} functions={} indirect_calls={} roots_found={}",
         r.e_machine, r.e_flags, r.functions, r.indirect_calls, r.roots_found
@@ -246,47 +287,88 @@ fn scan_one(path: &Path) -> Result<()> {
     if !r.parse_note.is_empty() {
         println!("note: {}", r.parse_note);
     }
-    for (name, hit) in &r.syscalls {
-        let ev: Vec<_> = hit.evidence.iter().map(|e| e.as_str()).collect();
+
+    for v in vulnerable_rows(&program_id, &r) {
+        print!(
+            "vulnerable {:<14} {:<32} class={:<18} confidence={:<9} count={:<4} evidence={}",
+            v.kind, v.name, v.class, v.confidence, v.count, v.evidence
+        );
+        if !v.selectors.is_empty() {
+            print!(" selectors={{{}}}", v.selectors);
+        }
+        for (label, n) in [
+            ("unknown_selector_sites", v.unknown_selector_sites),
+            ("unknown_argument_sites", v.unknown_argument_sites),
+            ("unreachable_sites", v.unreachable_sites),
+        ] {
+            if n > 0 {
+                print!(" {label}={n}");
+            }
+        }
+        if !v.matched.is_empty() {
+            print!(" matched={}", v.matched);
+        }
+        println!();
+    }
+
+    for q in pq_rows(&program_id, &r) {
+        match q.kind {
+            "table" => println!(
+                "pq {:<8} {:<13} confidence={:<9} form={} at {} windows={}/{} code_refs={}",
+                q.kind,
+                q.scheme,
+                q.confidence,
+                q.form.unwrap_or_default(),
+                q.address.unwrap_or_default(),
+                q.windows_matched.unwrap_or_default(),
+                q.windows_tried.unwrap_or_default(),
+                q.code_refs.unwrap_or_default()
+            ),
+            _ => println!(
+                "pq {:<8} {:<13} confidence={:<9} matched={} count={}",
+                q.kind,
+                q.scheme,
+                q.confidence,
+                q.matched.unwrap_or_default(),
+                q.count.unwrap_or_default()
+            ),
+        }
+    }
+
+    if r.sysvar_compared {
+        println!("instructions sysvar compared");
+    }
+    for v in r
+        .precompile
+        .iter()
+        .filter(|v| precompile::confidence(v, r.sysvar_compared).is_none())
+    {
         println!(
-            "syscall {name:<36} class={:<18} sites={:<4} evidence={} selectors={:?} unknown_selector_sites={} unreachable_sites={}",
-            class_of(name).as_str(),
-            hit.count,
-            ev.join("+"),
-            hit.selectors,
-            hit.unknown_selector_sites,
-            hit.unreachable_sites
+            "precompile id unused {:<28} rule={}",
+            v.name.as_str(),
+            v.rule.as_str()
+        );
+    }
+    if r.pq_tables.iter().any(|t| t.scheme == "keccak-f1600") {
+        println!("keccak round constant table in data");
+    }
+    if r.keccak_constants_inline > 0 {
+        println!(
+            "keccak round constants as lddw: {}/24 distinct",
+            r.keccak_constants_inline
         );
     }
     for (h, n) in &r.unresolved_static_hashes {
         println!("unresolved static call hash {h:#010x} x{n}");
     }
-    for t in &r.pq_tables {
-        println!(
-            "pq table {:<13} form={:<28} at {:#x} windows={}/{} code_refs={}",
-            t.scheme, t.form, t.address, t.windows_matched, t.windows_tried, t.code_refs
-        );
-    }
-    if r.keccak_constants_inline > 0 {
-        println!(
-            "pq keccak round constants as lddw: {}/24 distinct",
-            r.keccak_constants_inline
-        );
-    }
-    for (name, n) in &r.pq_weak {
-        println!("pq weak signal {name}: {n} immediates");
-    }
-    for v in &r.precompile {
-        println!(
-            "precompile {:<28} rule={:<18} sites={:<4} unknown_argument_sites={}",
-            v.name.as_str(),
-            v.rule.as_str(),
-            v.sites,
-            v.unknown_argument_sites
-        );
-    }
-    if r.sysvar_compared {
-        println!("instructions sysvar compared");
+    let irrelevant: Vec<&str> = r
+        .syscalls
+        .keys()
+        .filter(|n| syscalls::by_name(n).is_some_and(|s| s.indicates.is_none()))
+        .map(|n| n.as_str())
+        .collect();
+    if !irrelevant.is_empty() {
+        println!("other syscalls: {}", irrelevant.join(" "));
     }
     Ok(())
 }
@@ -294,7 +376,7 @@ fn scan_one(path: &Path) -> Result<()> {
 fn scan_all(raw: &Path, out: &Path) -> Result<()> {
     fs::create_dir_all(out)?;
     let table = syscalls::hash_table();
-    let rbs = precompile::decoded_refs();
+    let refs = precompile::decoded_refs();
 
     // Programs with a downloaded ELF (closed, retracted or skipped ones have none).
     let mut programs = Vec::new();
@@ -314,10 +396,10 @@ fn scan_all(raw: &Path, out: &Path) -> Result<()> {
     let total = programs.len();
     let done = AtomicUsize::new(0);
     let step = (total / 20).max(1);
-    let results: Vec<(SummaryRow, Vec<DepRow>)> = programs
+    let results: Vec<(SummaryRow, Vec<VulnerableRow>, Vec<PqRow>)> = programs
         .par_iter()
         .map(|p| {
-            let r = scan_program(p, raw, &table, &rbs);
+            let r = scan_program(p, raw, &table, &refs);
             let n = done.fetch_add(1, Ordering::Relaxed) + 1;
             if n % step == 0 || n == total {
                 eprintln!("scanned {n}/{total}");
@@ -326,21 +408,31 @@ fn scan_all(raw: &Path, out: &Path) -> Result<()> {
         })
         .collect();
 
-    let mut deps = csv::Writer::from_path(out.join("dependencies.csv"))?;
     let mut summary = csv::Writer::from_path(out.join("scan_summary.csv"))?;
-    let mut flagged = 0usize;
-    for (s, ds) in &results {
-        if s.vulnerable_syscalls + s.vulnerable_precompile_refs > 0 {
-            flagged += 1;
-        }
-        for d in ds {
-            deps.serialize(d)?;
-        }
+    let mut vulnerable = csv::Writer::from_path(out.join("vulnerable.csv"))?;
+    let mut pq = csv::Writer::from_path(out.join("pq.csv"))?;
+    let mut v_confirmed = 0;
+    let mut pq_confirmed = 0;
+    for (s, vs, ps) in &results {
+        v_confirmed += usize::from(s.vulnerable == Some(Confidence::Confirmed));
+        pq_confirmed += usize::from(s.post_quantum == Some(Confidence::Confirmed));
         summary.serialize(s)?;
+        for v in vs {
+            vulnerable.serialize(v)?;
+        }
+        for q in ps {
+            pq.serialize(q)?;
+        }
     }
-    deps.flush()?;
     summary.flush()?;
-    eprintln!("scanned {total} ELFs; {flagged} with quantum-vulnerable dependencies");
+    vulnerable.flush()?;
+    pq.flush()?;
+
+    println!(
+        "scanned {total} ELFs; \
+         {v_confirmed} with confirmed quantum-vulnerable dependencies; \
+         {pq_confirmed} with confirmed post-quantum implementations"
+    );
     Ok(())
 }
 
@@ -348,47 +440,155 @@ fn elf_path(raw: &Path, p: &fetch::ProgramRow) -> PathBuf {
     raw.join("elf").join(format!("{}.so", p.program_id))
 }
 
-/// Rows for PQ implementations found by their constant tables (`pqtables`). Lattice tables (ML-DSA,
-/// ML-KEM, Falcon) are `PqImplementation`. Keccak round constants only support such a hit, hence
-/// `marker`. Moduli among immediates are `Weak`. `count` is the number of reachable code references
-/// (tables) or occurrences (immediates).
-fn pq_rows<'a>(
-    r: &elf::ElfReport,
-    dep: &dyn Fn(&'static str, &str, Class, String) -> DepRow,
-) -> Vec<DepRow> {
+fn vulnerable_row(
+    program_id: &str,
+    kind: &'static str,
+    name: &str,
+    class: Class,
+    confidence: Confidence,
+) -> VulnerableRow {
+    VulnerableRow {
+        program_id: program_id.to_string(),
+        kind,
+        name: name.to_string(),
+        class,
+        confidence,
+        evidence: String::new(),
+        count: 0,
+        selectors: String::new(),
+        unknown_selector_sites: 0,
+        unknown_argument_sites: 0,
+        unreachable_sites: 0,
+        matched: String::new(),
+    }
+}
+
+fn hex_list(values: &[i64]) -> String {
+    values
+        .iter()
+        .map(|&v| format!("{:#x}", v as u64))
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+/// Rows for vulnerable.csv: syscalls, precompile IDs, and inline pieces of IDs
+/// without a dependency row.
+fn vulnerable_rows(program_id: &str, r: &elf::ElfReport) -> Vec<VulnerableRow> {
     let mut rows = Vec::new();
-    for t in &r.pq_tables {
-        let class = if t.scheme == "keccak-f1600" {
-            Class::Marker
-        } else {
-            Class::PqImplementation
+
+    for (name, hit) in &r.syscalls {
+        let (class, indication) = match syscalls::by_name(name) {
+            Some(Syscall {
+                indicates: None, ..
+            }) => continue,
+            Some(Syscall {
+                indicates: Some(ci),
+                ..
+            }) => *ci,
+            None => (Class::Unknown, Indication::Ambiguous),
         };
-        let evidence = format!(
-            "table {} at {:#x}, windows {}/{}",
-            t.form, t.address, t.windows_matched, t.windows_tried
-        );
-        rows.push(DepRow {
-            count: t.code_refs,
-            ..dep("pq_table", t.scheme, class, evidence)
+        let reachable_calls = hit.count - hit.unreachable_sites;
+        rows.push(VulnerableRow {
+            evidence: hit
+                .evidence
+                .iter()
+                .map(|e| e.as_str())
+                .collect::<Vec<_>>()
+                .join("+"),
+            count: hit.count,
+            selectors: hit
+                .selectors
+                .iter()
+                .map(|v| v.to_string())
+                .collect::<Vec<_>>()
+                .join(";"),
+            unknown_selector_sites: hit.unknown_selector_sites,
+            unreachable_sites: hit.unreachable_sites,
+            ..vulnerable_row(
+                &program_id,
+                "syscall",
+                name,
+                class,
+                indication.confidence(reachable_calls),
+            )
         });
     }
-    if r.keccak_constants_inline > 0 {
-        let evidence = format!(
-            "round constants as lddw, {}/24 distinct",
-            r.keccak_constants_inline
-        );
-        rows.push(DepRow {
-            count: r.keccak_constants_inline,
-            ..dep("pq_table", "keccak-f1600", Class::Marker, evidence)
+
+    for v in &r.precompile {
+        let Some(confidence) = precompile::confidence(v, r.sysvar_compared) else {
+            continue;
+        };
+        let mut evidence = v.rule.as_str().to_string();
+        if confidence == Confidence::Confirmed && v.name != RefName::ZkElgamalProofProgram {
+            evidence.push_str("+sysvar_compared");
+        }
+        rows.push(VulnerableRow {
+            evidence,
+            count: v.sites,
+            unknown_argument_sites: v.unknown_argument_sites,
+            ..vulnerable_row(
+                &program_id,
+                "precompile_ref",
+                v.name.as_str(),
+                Class::QuantumVulnerable,
+                confidence,
+            )
         });
     }
-    for (name, n) in &r.pq_weak {
-        rows.push(DepRow {
-            count: *n,
-            ..dep("pq_table", name, Class::Weak, "immediates".into())
+
+    for (name, pieces) in &r.inline_pieces {
+        rows.push(VulnerableRow {
+            evidence: "inline_pieces".into(),
+            count: pieces.len(),
+            matched: hex_list(pieces),
+            ..vulnerable_row(
+                &program_id,
+                "inline_pieces",
+                name.as_str(),
+                Class::QuantumVulnerable,
+                Confidence::Weak,
+            )
         });
     }
+
     rows
+}
+
+/// Rows for pq.csv: lattice tables found in data, and PQ constants found only
+/// as immediates. Keccak constants are not rows; see the summary.
+fn pq_rows(program_id: &str, r: &elf::ElfReport) -> Vec<PqRow> {
+    let base = |kind, scheme: &str, confidence| PqRow {
+        program_id: program_id.to_string(),
+        kind,
+        scheme: scheme.to_string(),
+        class: Class::PqImplementation,
+        confidence,
+        form: None,
+        address: None,
+        windows_matched: None,
+        windows_tried: None,
+        code_refs: None,
+        matched: None,
+        count: None,
+    };
+    let tables = r
+        .pq_tables
+        .iter()
+        .filter(|t| t.scheme != "keccak-f1600")
+        .map(|t| PqRow {
+            form: Some(t.form.clone()),
+            address: Some(format!("{:#x}", t.address)),
+            windows_matched: Some(t.windows_matched),
+            windows_tried: Some(t.windows_tried),
+            code_refs: Some(t.code_refs),
+            ..base("table", t.scheme, Confidence::Confirmed)
+        });
+    let constants = r.pq_weak.iter().map(|w| PqRow {
+        matched: Some(format!("{:#x}", w.value)),
+        count: Some(w.count),
+        ..base("constant", w.name, Confidence::Weak)
+    });
+    tables.chain(constants).collect()
 }
 
 /// Scan one program's ELF. Never fails: read and parse errors are recorded in the summary row so
@@ -397,108 +597,76 @@ fn scan_program(
     p: &fetch::ProgramRow,
     raw: &Path,
     table: &HashMap<u32, &'static syscalls::Syscall>,
-    rbs: &[precompile::RefBytes],
-) -> (SummaryRow, Vec<DepRow>) {
+    refs: &[precompile::RefBytes],
+) -> (SummaryRow, Vec<VulnerableRow>, Vec<PqRow>) {
     let mut s = SummaryRow {
         program_id: p.program_id.clone(),
-        loader: p.loader.clone(),
+        loader: p.loader,
         upgradeable: p.upgradeable,
         e_machine: None,
         e_flags: None,
         parse_ok: false,
         error: String::new(),
-        vulnerable_syscalls: 0,
-        vulnerable_precompile_refs: 0,
+        parse_note: String::new(),
+        vulnerable: None,
+        post_quantum: None,
+        instructions_sysvar_compared: false,
+        precompile_ids_unused: String::new(),
+        keccak_table: false,
+        keccak_constants_inline: 0,
         unresolved_static_hashes: 0,
         indirect_calls: 0,
         roots_found: false,
         unknown_imports: String::new(),
-        parse_note: String::new(),
-    };
-    let mut deps = Vec::new();
-    let dep = |kind, name: &str, class, evidence: String| DepRow {
-        program_id: p.program_id.clone(),
-        loader: p.loader.clone(),
-        upgradeable: p.upgradeable,
-        kind,
-        name: name.to_string(),
-        class,
-        evidence,
-        count: 0,
-        selectors: String::new(),
-        unknown_selector_sites: 0,
-        unreachable_sites: 0,
-        unknown_argument_sites: 0,
     };
 
     let bytes = match fs::read(elf_path(raw, p)) {
         Ok(b) => b,
         Err(e) => {
             s.error = format!("read: {e}");
-            return (s, deps);
+            return (s, Vec::new(), Vec::new());
+        }
+    };
+    let r = match elf::scan_elf(&bytes, table, refs) {
+        Ok(r) => r,
+        Err(e) => {
+            s.error = format!("{e:#}");
+            return (s, Vec::new(), Vec::new());
         }
     };
 
-    match elf::scan_elf(&bytes, table, rbs) {
-        Ok(r) => {
-            s.parse_ok = true;
-            s.e_machine = Some(r.e_machine);
-            s.e_flags = Some(r.e_flags);
-            s.unresolved_static_hashes = r.unresolved_static_hashes.len();
-            s.indirect_calls = r.indirect_calls;
-            s.roots_found = r.roots_found;
-            s.parse_note = r.parse_note.clone();
-            let mut unknown = Vec::new();
-            for (name, hit) in &r.syscalls {
-                let class = class_of(name);
-                match class {
-                    Class::QuantumVulnerable => s.vulnerable_syscalls += 1,
-                    Class::Unknown => unknown.push(name.clone()),
-                    Class::Benign => continue,
-                    _ => (),
-                }
-                let evidence = hit
-                    .evidence
-                    .iter()
-                    .map(|e| e.as_str())
-                    .collect::<Vec<_>>()
-                    .join("+");
-                deps.push(DepRow {
-                    count: hit.count,
-                    selectors: hit
-                        .selectors
-                        .iter()
-                        .map(|v| v.to_string())
-                        .collect::<Vec<_>>()
-                        .join(";"),
-                    unknown_selector_sites: hit.unknown_selector_sites,
-                    unreachable_sites: hit.unreachable_sites,
-                    ..dep("syscall", name, class, evidence)
-                });
-            }
-            s.unknown_imports = unknown.join(";");
-            deps.extend(pq_rows(&r, &dep));
+    let vrows = vulnerable_rows(&p.program_id, &r);
+    let prows = pq_rows(&p.program_id, &r);
 
-            for v in &r.precompile {
-                let class = precompile::precompile_class(v, r.sysvar_compared);
-                if class == Class::QuantumVulnerable {
-                    s.vulnerable_precompile_refs += 1;
-                }
-                let mut evidence = v.rule.as_str().to_string();
-                if class == Class::QuantumVulnerable
-                    && v.rule == Rule::IdCompared
-                    && r.sysvar_compared
-                {
-                    evidence.push_str("+sysvar_compared");
-                }
-                deps.push(DepRow {
-                    count: v.sites,
-                    unknown_argument_sites: v.unknown_argument_sites,
-                    ..dep("precompile_ref", v.name.as_str(), class, evidence)
-                });
-            }
-        }
-        Err(e) => s.error = format!("{e:#}"),
-    }
-    (s, deps)
+    s.parse_ok = true;
+    s.e_machine = Some(r.e_machine);
+    s.e_flags = Some(r.e_flags);
+    s.parse_note = r.parse_note.clone();
+    s.vulnerable = vrows
+        .iter()
+        .filter(|v| v.class == Class::QuantumVulnerable)
+        .map(|v| v.confidence)
+        .min();
+    s.post_quantum = prows.iter().map(|v| v.confidence).min();
+    s.instructions_sysvar_compared = r.sysvar_compared;
+    s.precompile_ids_unused = r
+        .precompile
+        .iter()
+        .filter(|v| precompile::confidence(v, r.sysvar_compared).is_none())
+        .map(|v| format!("{}:{}", v.name.as_str(), v.rule.as_str()))
+        .collect::<Vec<_>>()
+        .join(";");
+    s.keccak_table = r.pq_tables.iter().any(|t| t.scheme == "keccak-f1600");
+    s.keccak_constants_inline = r.keccak_constants_inline;
+    s.unresolved_static_hashes = r.unresolved_static_hashes.len();
+    s.indirect_calls = r.indirect_calls;
+    s.roots_found = r.roots_found;
+    s.unknown_imports = vrows
+        .iter()
+        .filter(|v| v.class == Class::Unknown)
+        .map(|v| v.name.as_str())
+        .collect::<Vec<_>>()
+        .join(";");
+
+    (s, vrows, prows)
 }

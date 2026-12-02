@@ -97,11 +97,13 @@ pub struct ElfReport {
     /// Distinct Keccak round constants among reachable `lddw` values.
     pub keccak_constants_inline: usize,
     /// Weak signals: moduli among immediates, by name, with counts.
-    pub pq_weak: BTreeMap<&'static str, usize>,
+    pub pq_weak: Vec<pqtables::WeakConstant>,
     /// Precompile rule application results.
     pub precompile: Vec<IdVerdict>,
     /// Convenience flag for comparison against instructions_sysvar account.
     pub sysvar_compared: bool,
+    /// One entry per ID that the verdicts filter dropped but whose pieces were seen.
+    pub inline_pieces: Vec<(RefName, Vec<i64>)>,
 }
 
 struct Range {

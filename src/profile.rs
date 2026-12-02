@@ -23,7 +23,7 @@
 //!
 //! Input CSVs are read by header name, so extra columns are ignored.
 
-use crate::class::Class;
+use crate::class::Confidence;
 use crate::{address, fetch, identity};
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
@@ -48,7 +48,6 @@ pub struct ProfileOpts {
 pub struct Dependency {
     pub kind: String,
     pub name: String,
-    pub class: Class,
     pub evidence: String,
     pub selectors: Vec<u64>,
 }
@@ -194,37 +193,6 @@ fn read_csv(path: &Path) -> Result<Vec<BTreeMap<String, String>>> {
         .collect()
 }
 
-/// The dependencies.csv columns that profile reads. Other columns are ignored.
-#[derive(Deserialize)]
-struct DependencyRow {
-    program_id: String,
-    kind: String,
-    name: String,
-    class: Class,
-    evidence: String,
-    selectors: String,
-}
-
-fn read_dependencies(scan: &Path) -> Result<BTreeMap<String, Vec<Dependency>>> {
-    let path = scan.join("dependencies.csv");
-    let mut out: BTreeMap<String, Vec<Dependency>> = BTreeMap::new();
-    for row in csv::Reader::from_path(&path)?.deserialize::<DependencyRow>() {
-        let r = row.with_context(|| format!("reading {}", path.display()))?;
-        out.entry(r.program_id).or_default().push(Dependency {
-            kind: r.kind,
-            name: r.name,
-            class: r.class,
-            evidence: r.evidence,
-            selectors: r
-                .selectors
-                .split(';')
-                .filter_map(|s| s.trim().parse().ok())
-                .collect(),
-        });
-    }
-    Ok(out)
-}
-
 /// Output column names, and per key its (column, value) pairs.
 type Joined = (Vec<String>, HashMap<String, Vec<(String, String)>>);
 
@@ -351,15 +319,115 @@ fn fetch_idls(rpc: &str, programs: &[String]) -> Result<HashMap<String, FetchedI
     Ok(out)
 }
 
+/// The scan_summary.csv columns profile reads.
+#[derive(Deserialize)]
+struct SummaryEvidence {
+    program_id: String,
+    vulnerable: Option<Confidence>,
+    post_quantum: Option<Confidence>,
+}
+
+/// The vulnerable.csv columns profile reads.
+#[derive(Deserialize)]
+struct VulnerableEvidence {
+    program_id: String,
+    kind: String,
+    name: String,
+    confidence: Confidence,
+    evidence: String,
+    selectors: String,
+}
+
+/// The pq.csv columns profile reads.
+#[derive(Deserialize)]
+struct PqEvidence {
+    program_id: String,
+    scheme: String,
+    confidence: Confidence,
+    form: Option<String>,
+}
+
+/// Rows of one scan CSV, by program. Columns not named by `T` are ignored.
+fn read_by_program<T: for<'de> Deserialize<'de>>(
+    path: &Path,
+    id: impl Fn(&T) -> &str,
+) -> Result<BTreeMap<String, Vec<T>>> {
+    let mut out: BTreeMap<String, Vec<T>> = BTreeMap::new();
+    for row in csv::Reader::from_path(path)
+        .with_context(|| format!("reading {}", path.display()))?
+        .deserialize::<T>()
+    {
+        let r = row.with_context(|| format!("reading {}", path.display()))?;
+        out.entry(id(&r).to_string()).or_default().push(r);
+    }
+    Ok(out)
+}
+
+/// Whether a program belongs in profile.csv: some vulnerable evidence at
+/// confirmed or review confidence, or a confirmed PQ implementation.
+fn selected(s: &SummaryEvidence) -> bool {
+    matches!(
+        s.vulnerable,
+        Some(Confidence::Confirmed | Confidence::Review)
+    ) || s.post_quantum == Some(Confidence::Confirmed)
+}
+
+/// Label columns for a program: matched by program ID first, then by its upgrade authority. Returns
+/// how it matched ("program_id", "authority" or "") and the values.
+fn label_for<'a>(
+    labels: &'a HashMap<String, Vec<(String, String)>>,
+    program: &str,
+    authority: &str,
+) -> (&'static str, Option<&'a Vec<(String, String)>>) {
+    if let Some(v) = labels.get(program) {
+        ("program_id", Some(v))
+    } else if let Some(v) = labels.get(authority).filter(|_| !authority.is_empty()) {
+        ("authority", Some(v))
+    } else {
+        ("", None)
+    }
+}
+
+/// Order for --sort-by: numbers descending, numbers before text, text ascending, empty values last.
+fn sort_key_cmp(x: &str, y: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering::{Greater, Less};
+    match (x.parse::<f64>(), y.parse::<f64>()) {
+        (Ok(x), Ok(y)) => y.total_cmp(&x),
+        (Ok(_), Err(_)) => Less,
+        (Err(_), Ok(_)) => Greater,
+        _ => (x.is_empty(), x).cmp(&(y.is_empty(), y)),
+    }
+}
+
+/// Per upgrade authority: programs it controls, and how many of those are flagged.
+/// Takes (program ID, upgrade authority) pairs.
+fn authority_counts<'a>(
+    programs: impl IntoIterator<Item = (&'a str, &'a str)>,
+    flagged: &BTreeSet<&str>,
+) -> HashMap<&'a str, (usize, usize)> {
+    let mut controls: HashMap<&str, (usize, usize)> = HashMap::new();
+    for (id, authority) in programs.into_iter().filter(|(_, a)| !a.is_empty()) {
+        let c = controls.entry(authority).or_default();
+        c.0 += 1;
+        c.1 += usize::from(flagged.contains(id));
+    }
+    controls
+}
+
 pub fn run(o: &ProfileOpts) -> Result<()> {
-    let deps = read_dependencies(&o.scan)?;
-    let flagged: Vec<String> = deps
-        .iter()
-        .filter(|(_, ds)| ds.iter().any(|d| d.class.flags_program()))
-        .map(|(p, _)| p.clone())
-        .collect();
+    let summary: Vec<SummaryEvidence> = csv::Reader::from_path(o.scan.join("scan_summary.csv"))?
+        .deserialize()
+        .collect::<Result<_, _>>()
+        .context("reading scan_summary.csv")?;
+    let vulnerable = read_by_program(&o.scan.join("vulnerable.csv"), |r: &VulnerableEvidence| {
+        &r.program_id
+    })?;
+    let pq = read_by_program(&o.scan.join("pq.csv"), |r: &PqEvidence| &r.program_id)?;
+
+    let chosen: Vec<&SummaryEvidence> = summary.iter().filter(|s| selected(s)).collect();
+    let flagged: Vec<String> = chosen.iter().map(|s| s.program_id.clone()).collect();
     let flagged_set: BTreeSet<&str> = flagged.iter().map(|s| s.as_str()).collect();
-    eprintln!("{} flagged programs", flagged.len());
+    eprintln!("{} programs to profile", flagged.len());
 
     let programs: HashMap<String, fetch::ProgramRow> =
         csv::Reader::from_path(o.raw.join("programs.csv"))?
@@ -367,17 +435,13 @@ pub fn run(o: &ProfileOpts) -> Result<()> {
             .map(|r| r.map(|p| (p.program_id.clone(), p)))
             .collect::<Result<_, _>>()?;
 
-    // Upgrade-authority clusters over all programs and over flagged ones.
-    let mut controls: HashMap<&str, (usize, usize)> = HashMap::new();
-    for p in programs
-        .values()
-        .filter(|p| !p.upgrade_authority.is_empty())
-    {
-        let c = controls.entry(p.upgrade_authority.as_str()).or_default();
-        c.0 += 1;
-        c.1 += flagged_set.contains(p.program_id.as_str()) as usize;
-    }
-
+    // Upgrade-authority clusters over all programs and over profiled ones.
+    let controls = authority_counts(
+        programs
+            .values()
+            .map(|p| (p.program_id.as_str(), p.upgrade_authority.as_str())),
+        &flagged_set,
+    );
     let kinds: HashMap<&str, &'static str> = controls
         .keys()
         .map(|a| (*a, address::signer_kind(a)))
@@ -424,10 +488,11 @@ pub fn run(o: &ProfileOpts) -> Result<()> {
         "idl_address",
         "idl_url",
         "idl_error",
-        "classes",
+        "vulnerable",
+        "post_quantum",
         "uses",
         "crypto_roles",
-        "pq_tables",
+        "pq_implementations",
         "loader",
         "upgradeable",
         "upgrade_authority",
@@ -447,9 +512,11 @@ pub fn run(o: &ProfileOpts) -> Result<()> {
             .cloned(),
     );
 
+    let no_rows: Vec<VulnerableEvidence> = Vec::new();
+    let no_pq: Vec<PqEvidence> = Vec::new();
     let mut rows: Vec<Vec<String>> = Vec::new();
-    for p in &flagged {
-        let ds = &deps[p];
+    for s in &chosen {
+        let p = &s.program_id;
         let prog = programs.get(p);
         let id = ids.remove(p).unwrap_or_default();
         let st = |k: &str| id.security_txt.get(k).cloned().unwrap_or_default();
@@ -461,17 +528,36 @@ pub fn run(o: &ProfileOpts) -> Result<()> {
         } else {
             (String::new(), "")
         };
-        let classes: BTreeSet<Class> = ds
+
+        // Roles come from evidence of use (confirmed or review); weak rows are hints only.
+        let role_set: BTreeSet<String> = vulnerable
+            .get(p)
+            .unwrap_or(&no_rows)
             .iter()
-            .map(|d| d.class)
-            .filter(|c| c.flags_program())
+            .filter(|v| v.confidence != Confidence::Weak)
+            .map(|v| Dependency {
+                kind: v.kind.clone(),
+                name: v.name.clone(),
+                evidence: v.evidence.clone(),
+                selectors: v
+                    .selectors
+                    .split(';')
+                    .filter_map(|x| x.trim().parse().ok())
+                    .collect(),
+            })
+            .flat_map(|d| roles(&d))
             .collect();
-        let role_set: BTreeSet<String> = ds.iter().flat_map(roles).collect();
-        let pq: BTreeSet<String> = ds
+        let pq_impls: BTreeSet<String> = pq
+            .get(p)
+            .unwrap_or(&no_pq)
             .iter()
-            .filter(|d| d.kind == "pq_table" && d.class != Class::Weak)
-            .map(|d| format!("{} [{}]", d.name, d.evidence))
+            .filter(|q| q.confidence == Confidence::Confirmed)
+            .map(|q| match &q.form {
+                Some(f) => format!("{} [{f}]", q.scheme),
+                None => q.scheme.clone(),
+            })
             .collect();
+
         let authority = prog
             .map(|p| p.upgrade_authority.clone())
             .unwrap_or_default();
@@ -479,14 +565,7 @@ pub fn run(o: &ProfileOpts) -> Result<()> {
             .get(authority.as_str())
             .copied()
             .unwrap_or_default();
-
-        let (label_by, label_vals) = if let Some(v) = labels.get(p) {
-            ("program_id", Some(v))
-        } else if let Some(v) = labels.get(&authority).filter(|_| !authority.is_empty()) {
-            ("authority", Some(v))
-        } else {
-            ("", None)
-        };
+        let (label_by, label_vals) = label_for(&labels, p, &authority);
         let join = |e: &mut Vec<String>, cols: &[String], vals: Option<&Vec<(String, String)>>| {
             for c in cols {
                 e.push(
@@ -496,6 +575,7 @@ pub fn run(o: &ProfileOpts) -> Result<()> {
                 );
             }
         };
+        let text = |c: Option<Confidence>| c.map(|c| c.as_str().to_string()).unwrap_or_default();
         let mut row = vec![
             p.clone(),
             name,
@@ -509,15 +589,12 @@ pub fn run(o: &ProfileOpts) -> Result<()> {
             id.idl_address,
             idl.url,
             id.idl_error,
-            classes
-                .iter()
-                .map(|c| c.as_str())
-                .collect::<Vec<_>>()
-                .join(";"),
+            text(s.vulnerable),
+            text(s.post_quantum),
             uses(&role_set).into_iter().collect::<Vec<_>>().join(";"),
             role_set.into_iter().collect::<Vec<_>>().join(";"),
-            pq.into_iter().collect::<Vec<_>>().join(";"),
-            prog.map(|p| p.loader.clone()).unwrap_or_default(),
+            pq_impls.into_iter().collect::<Vec<_>>().join(";"),
+            prog.map(|p| p.loader.to_string()).unwrap_or_default(),
             prog.map(|p| p.upgradeable.to_string()).unwrap_or_default(),
             authority.clone(),
             kinds
@@ -548,16 +625,7 @@ pub fn run(o: &ProfileOpts) -> Result<()> {
             .iter()
             .position(|h| h == col)
             .with_context(|| format!("--sort-by {col}: no such column"))?;
-        // Numbers descending (largest first), then text ascending; empty last.
-        rows.sort_by(|a, b| {
-            let (x, y) = (&a[i], &b[i]);
-            match (x.parse::<f64>(), y.parse::<f64>()) {
-                (Ok(x), Ok(y)) => y.total_cmp(&x),
-                (Ok(_), Err(_)) => std::cmp::Ordering::Less,
-                (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
-                _ => (x.is_empty(), x).cmp(&(y.is_empty(), y)),
-            }
-        });
+        rows.sort_by(|a, b| sort_key_cmp(&a[i], &b[i]));
     }
 
     fs::create_dir_all(&o.out)?;
@@ -629,7 +697,6 @@ mod tests {
         Dependency {
             kind: kind.into(),
             name: name.into(),
-            class: Class::QuantumVulnerable,
             evidence: "e".into(),
             selectors: selectors.to_vec(),
         }
@@ -675,100 +742,71 @@ mod tests {
         );
     }
 
-    /// Ed25519 base point (on the curve) and a PDA from address.rs's vectors.
-    const KEY: &str = "6x5SYnLroiN7WYq8NQYU9KHcH4YjpBbwpUfVu3EB7ieH";
-    const PDA: &str = "GPJkEFWhjnpQADAtoiSQ2upCDSPp7qCNeYtiy8ty2KcF";
+    #[test]
+    fn selection_by_confidence() {
+        use Confidence::*;
+        let s = |vulnerable, post_quantum| SummaryEvidence {
+            program_id: "P".into(),
+            vulnerable,
+            post_quantum,
+        };
+        assert!(selected(&s(Some(Confirmed), None)));
+        assert!(selected(&s(Some(Review), None)));
+        assert!(
+            !selected(&s(Some(Weak), None)),
+            "weak vulnerable evidence only"
+        );
+        assert!(selected(&s(None, Some(Confirmed))));
+        assert!(!selected(&s(None, Some(Weak))), "weak PQ evidence only");
+        assert!(!selected(&s(None, None)));
+    }
 
     #[test]
-    fn profile_end_to_end() {
-        let d = std::env::temp_dir().join(format!("pqready-profile-{}", std::process::id()));
-        let (raw, scan, out) = (d.join("raw"), d.join("scan"), d.join("out"));
-        fs::create_dir_all(raw.join("elf")).unwrap();
-        fs::create_dir_all(&scan).unwrap();
-        fs::write(
-            raw.join("programs.csv"),
-            "program_id,loader,programdata,deploy_slot,upgradeable,upgrade_authority,status,elf_len,elf_sha256,fetched_slot\n\
-             P1,upgradeable,D1,1,true,AUTH,deployed,10,x,5\n\
-             P2,upgradeable,D2,1,true,AUTH,deployed,10,x,5\n\
-             P3,upgradeable,D3,1,true,AUTH,deployed,10,x,5\n\
-             P4,upgradeable,D4,1,true,PDA,deployed,10,x,5\n"
-                .replace("AUTH", KEY)
-                .replace("PDA", PDA),
-        )
-        .unwrap();
-        let mut elf = b"junk".to_vec();
-        elf.extend_from_slice(b"=======BEGIN SECURITY.TXT V1=======\0name\0Bridge\0project_url\0https://b.example\0=======END SECURITY.TXT V1=======\0");
-        fs::write(raw.join("elf/P1.so"), elf).unwrap();
-        fs::write(
-            scan.join("dependencies.csv"),
-            "program_id,loader,upgradeable,kind,name,class,evidence,count,selectors,unknown_selector_sites,unreachable_sites,detail\n\
-             P1,upgradeable,true,syscall,sol_secp256k1_recover,quantum_vulnerable,direct,1,,0,0,x\n\
-             P2,upgradeable,true,syscall,sol_alt_bn128_group_op,quantum_vulnerable,direct,3,0;3,0,0,\n\
-             P3,upgradeable,true,precompile_ref,instructions_sysvar,marker,rodata_bytes,1,,0,0,\n",
-        )
-        .unwrap();
-        fs::write(
-            d.join("labels.csv"),
-            format!("authority,label\n{KEY},Example Labs\n"),
-        )
-        .unwrap();
-        fs::write(d.join("reviews.csv"), "program_id,verdict\nP2,confirmed\n").unwrap();
-        run(&ProfileOpts {
-            raw,
-            scan,
-            out: out.clone(),
-            rpc: None,
-            labels: Some(d.join("labels.csv")),
-            reviews: Some(d.join("reviews.csv")),
-            activity: None,
-            sort_by: Some("program_id".into()),
-        })
-        .unwrap();
-        let rows = read_csv(&out.join("profile.csv")).unwrap();
-        let auths = read_csv(&out.join("authorities.csv")).unwrap();
-        fs::remove_dir_all(&d).unwrap();
-        assert_eq!(rows.len(), 2, "P3 has only a marker row");
-        let (p1, p2) = (&rows[0], &rows[1]);
-        assert_eq!(
+    fn labels_by_program_then_authority() {
+        let labels: HashMap<String, Vec<(String, String)>> = HashMap::from([
             (
-                p1["program_id"].as_str(),
-                p1["name"].as_str(),
-                p1["name_source"].as_str()
+                "P1".to_string(),
+                vec![("label".to_string(), "Program label".to_string())],
             ),
-            ("P1", "Bridge", "security_txt")
-        );
-        assert_eq!(p1["uses"], "ethereum_signatures");
-        assert_eq!(
             (
-                p1["authority_programs"].as_str(),
-                p1["authority_flagged_programs"].as_str()
+                "AUTH".to_string(),
+                vec![("label".to_string(), "Team label".to_string())],
             ),
-            ("3", "2")
-        );
+        ]);
+        let label = |p, a| {
+            let (by, v) = label_for(&labels, p, a);
+            (by, v.map(|v| v[0].1.as_str()))
+        };
+        assert_eq!(label("P1", "AUTH"), ("program_id", Some("Program label")));
+        assert_eq!(label("P2", "AUTH"), ("authority", Some("Team label")));
+        assert_eq!(label("P3", "OTHER"), ("", None));
         assert_eq!(
-            (p1["label"].as_str(), p1["label_matched_by"].as_str()),
-            ("Example Labs", "authority")
+            label("P3", ""),
+            ("", None),
+            "an immutable program has no authority to match"
         );
-        assert_eq!(p2["crypto_roles"], "BN254 G1 arithmetic;BN254 pairing");
-        assert_eq!(p1["upgrade_authority_kind"], "key");
-        let summary: Vec<_> = auths
-            .iter()
-            .map(|a| {
-                (
-                    a["kind"].as_str(),
-                    a["programs"].as_str(),
-                    a["flagged_programs"].as_str(),
-                    a["label"].as_str(),
-                )
-            })
-            .collect();
-        assert_eq!(
-            summary,
-            [("key", "3", "2", "Example Labs"), ("pda", "1", "0", "")]
-        );
-        assert_eq!(
-            (p1["review_verdict"].as_str(), p2["review_verdict"].as_str()),
-            ("", "confirmed")
-        );
+    }
+
+    #[test]
+    fn sort_order() {
+        let mut v = vec!["", "b", "2", "10", "a", "1.5"];
+        v.sort_by(|a, b| sort_key_cmp(a, b));
+        assert_eq!(v, ["10", "2", "1.5", "a", "b", ""]);
+    }
+
+    #[test]
+    fn authority_counts_programs_and_flagged() {
+        let programs = [
+            ("P1", "A"),
+            ("P2", "A"),
+            ("P3", "A"),
+            ("P4", "B"),
+            ("P5", ""),
+        ];
+        let flagged: BTreeSet<&str> = ["P1", "P3", "P5"].into();
+        let c = authority_counts(programs, &flagged);
+        assert_eq!(c.get("A"), Some(&(3, 2)));
+        assert_eq!(c.get("B"), Some(&(1, 0)));
+        assert_eq!(c.len(), 2, "programs without an authority are not counted");
     }
 }

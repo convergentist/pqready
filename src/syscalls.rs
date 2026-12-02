@@ -6,76 +6,135 @@
 //! means its calls are reported as "unresolved static call hashes" or "unknown imports" instead of
 //! being classified, so nothing is silently dropped.
 
-use crate::class::Class;
+use crate::class::{Class, Confidence};
 use std::collections::HashMap;
+
+/// How strongly a call to a syscall indicates its class.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Indication {
+    /// The call is the vulnerable operation itself (curve ops, pairings, ECDSA recovery).
+    Direct,
+    /// The call may or may not be vulnerable crypto (big_mod_exp: RSA or not).
+    Ambiguous,
+    /// The call is not vulnerable itself, but points to a design that usually is (Poseidon).
+    Hint,
+}
+
+impl Indication {
+    /// The confidence of a row for a syscall with this indication, given how many
+    /// of its call sites are reachable.
+    pub fn confidence(self, reachable_calls: usize) -> Confidence {
+        match self {
+            Indication::Direct if reachable_calls > 0 => Confidence::Confirmed,
+            Indication::Direct | Indication::Ambiguous => Confidence::Review,
+            Indication::Hint => Confidence::Weak,
+        }
+    }
+}
 
 pub struct Syscall {
     pub name: &'static str,
-    pub class: Class,
+    pub indicates: Option<(Class, Indication)>,
     /// What register r1 means at the call site, if useful for classification.
     pub r1_meaning: &'static str,
 }
 
-const fn s(name: &'static str, class: Class, r1_meaning: &'static str) -> Syscall {
+const fn s(
+    name: &'static str,
+    class: Class,
+    indication: Indication,
+    r1_meaning: &'static str,
+) -> Syscall {
     Syscall {
         name,
-        class,
+        indicates: Some((class, indication)),
         r1_meaning,
     }
 }
 
+/// A syscall irrelevant to PQ, listed so that static calls to it resolve to a name.
+const fn b(name: &'static str) -> Syscall {
+    Syscall {
+        name,
+        indicates: None,
+        r1_meaning: "",
+    }
+}
+
 use Class::*;
+use Indication::*;
 
 pub const SYSCALLS: &[Syscall] = &[
     // --- quantum-relevant ---
-    s("sol_secp256k1_recover", QuantumVulnerable, ""),
-    s("sol_curve_validate_point", QuantumVulnerable, "curve id"),
-    s("sol_curve_group_op", QuantumVulnerable, "curve id"),
-    s("sol_curve_multiscalar_mul", QuantumVulnerable, "curve id"),
-    s("sol_curve_decompress", QuantumVulnerable, "curve id"),
-    s("sol_curve_pairing_map", QuantumVulnerable, "curve id"),
+    s("sol_secp256k1_recover", QuantumVulnerable, Direct, ""),
+    s(
+        "sol_curve_validate_point",
+        QuantumVulnerable,
+        Direct,
+        "curve id",
+    ),
+    s("sol_curve_group_op", QuantumVulnerable, Direct, "curve id"),
+    s(
+        "sol_curve_multiscalar_mul",
+        QuantumVulnerable,
+        Direct,
+        "curve id",
+    ),
+    s(
+        "sol_curve_decompress",
+        QuantumVulnerable,
+        Direct,
+        "curve id",
+    ),
+    s(
+        "sol_curve_pairing_map",
+        QuantumVulnerable,
+        Direct,
+        "curve id",
+    ),
     s(
         "sol_alt_bn128_group_op",
         QuantumVulnerable,
+        Direct,
         "op (add/sub/mul/pairing)",
     ),
-    s("sol_alt_bn128_compression", QuantumVulnerable, "op"),
-    s("sol_big_mod_exp", Review, ""),
-    s("sol_poseidon", Marker, "parameters"),
+    s("sol_alt_bn128_compression", QuantumVulnerable, Direct, "op"),
+    s("sol_big_mod_exp", QuantumVulnerable, Ambiguous, ""),
+    s("sol_poseidon", QuantumVulnerable, Hint, "parameters"),
     // --- benign (listed so static calls to them resolve to a name) ---
-    s("abort", Benign, ""),
-    s("sol_panic_", Benign, ""),
-    s("sol_log_", Benign, ""),
-    s("sol_log_64_", Benign, ""),
-    s("sol_log_pubkey", Benign, ""),
-    s("sol_log_compute_units_", Benign, ""),
-    s("sol_log_data", Benign, ""),
-    s("sol_create_program_address", Benign, ""),
-    s("sol_try_find_program_address", Benign, ""),
-    s("sol_sha256", Benign, ""),
-    s("sol_sha512", Benign, ""),
-    s("sol_keccak256", Benign, ""),
-    s("sol_blake3", Benign, ""),
-    s("sol_get_clock_sysvar", Benign, ""),
-    s("sol_get_epoch_schedule_sysvar", Benign, ""),
-    s("sol_get_fees_sysvar", Benign, ""),
-    s("sol_get_rent_sysvar", Benign, ""),
-    s("sol_get_epoch_rewards_sysvar", Benign, ""),
-    s("sol_get_last_restart_slot", Benign, ""),
-    s("sol_get_sysvar", Benign, ""),
-    s("sol_get_epoch_stake", Benign, ""),
-    s("sol_memcpy_", Benign, ""),
-    s("sol_memmove_", Benign, ""),
-    s("sol_memcmp_", Benign, ""),
-    s("sol_memset_", Benign, ""),
-    s("sol_invoke_signed_c", Benign, ""),
-    s("sol_invoke_signed_rust", Benign, ""),
-    s("sol_alloc_free_", Benign, ""),
-    s("sol_set_return_data", Benign, ""),
-    s("sol_get_return_data", Benign, ""),
-    s("sol_get_processed_sibling_instruction", Benign, ""),
-    s("sol_get_stack_height", Benign, ""),
-    s("sol_remaining_compute_units", Benign, ""),
+    b("abort"),
+    b("sol_panic_"),
+    b("sol_log_"),
+    b("sol_log_64_"),
+    b("sol_log_pubkey"),
+    b("sol_log_compute_units_"),
+    b("sol_log_data"),
+    b("sol_create_program_address"),
+    b("sol_try_find_program_address"),
+    b("sol_sha256"),
+    b("sol_sha512"),
+    b("sol_keccak256"),
+    b("sol_blake3"),
+    b("sol_get_clock_sysvar"),
+    b("sol_get_epoch_schedule_sysvar"),
+    b("sol_get_fees_sysvar"),
+    b("sol_get_rent_sysvar"),
+    b("sol_get_epoch_rewards_sysvar"),
+    b("sol_get_last_restart_slot"),
+    b("sol_get_sysvar"),
+    b("sol_get_epoch_stake"),
+    b("sol_memcpy_"),
+    b("sol_memmove_"),
+    b("sol_memcmp_"),
+    b("sol_memset_"),
+    b("sol_invoke_signed_c"),
+    b("sol_invoke_signed_rust"),
+    b("sol_alloc_free_"),
+    b("sol_set_return_data"),
+    b("sol_get_return_data"),
+    b("sol_get_processed_sibling_instruction"),
+    b("sol_get_stack_height"),
+    b("sol_remaining_compute_units"),
 ];
 
 pub fn by_name(name: &str) -> Option<&'static Syscall> {
