@@ -333,25 +333,36 @@ pub const WEAK_IMM32: &[(i64, &str)] = &[
 ];
 pub const WEAK_IMM64: &[(u64, &str)] = &[(0xFFFF_FFFF_0000_0001, "goldilocks p")];
 
-pub fn weak_signals(
-    imm32s: impl Iterator<Item = i32>,
-    lddw_values: &[i64],
-) -> BTreeMap<&'static str, usize> {
-    let mut out = BTreeMap::new();
+/// A PQ constant found among instruction immediates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WeakConstant {
+    pub name: &'static str,
+    pub value: u64,
+    pub count: usize,
+}
+
+/// PQ moduli and field primes used as operands: 32-bit immediates against `WEAK_IMM32`, `lddw`
+/// values against `WEAK_IMM64`. One entry per constant found, ordered by name.
+pub fn weak_signals(imm32s: impl Iterator<Item = i32>, lddw_values: &[i64]) -> Vec<WeakConstant> {
+    let mut found: BTreeMap<(&'static str, u64), usize> = BTreeMap::new();
     for imm in imm32s {
-        if let Some((_, name)) = WEAK_IMM32
+        let (signed, unsigned) = (i64::from(imm), i64::from(imm as u32));
+        if let Some(&(v, name)) = WEAK_IMM32
             .iter()
-            .find(|(v, _)| *v == i64::from(imm) || *v == i64::from(imm as u32))
+            .find(|(v, _)| *v == signed || *v == unsigned)
         {
-            *out.entry(*name).or_default() += 1;
+            *found.entry((name, v as u64)).or_default() += 1;
         }
     }
     for &v in lddw_values {
-        if let Some((_, name)) = WEAK_IMM64.iter().find(|(w, _)| *w == v as u64) {
-            *out.entry(*name).or_default() += 1;
+        if let Some(&(w, name)) = WEAK_IMM64.iter().find(|(w, _)| *w == v as u64) {
+            *found.entry((name, w)).or_default() += 1;
         }
     }
-    out
+    found
+        .into_iter()
+        .map(|((name, value), count)| WeakConstant { name, value, count })
+        .collect()
 }
 
 #[cfg(test)]

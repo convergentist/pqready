@@ -14,12 +14,12 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
-    fs,
+    fmt, fs,
     path::{Path, PathBuf},
     thread,
     time::Duration,
@@ -27,18 +27,50 @@ use std::{
 
 pub const LOADER_V1: &str = "BPFLoader1111111111111111111111111111111111";
 pub const LOADER_V2: &str = "BPFLoader2111111111111111111111111111111111";
-pub const LOADER_UPGRADEABLE: &str = "BPFLoaderUpgradeab1e11111111111111111111111";
+pub const LOADER_V3: &str = "BPFLoaderUpgradeab1e11111111111111111111111";
 pub const LOADER_V4: &str = "LoaderV411111111111111111111111111111111111";
 
 pub const UPGRADEABLE_PROGRAM_LEN: u64 = 36;
 pub const PROGRAMDATA_HEADER_LEN: usize = 45;
 pub const LOADER_V4_HEADER_LEN: usize = 48;
 
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LoaderVersion {
+    V1,
+    V2,
+    V3,
+    V4,
+}
+
+impl LoaderVersion {
+    pub fn as_str(self) -> &'static str {
+        use LoaderVersion::*;
+        match self {
+            V1 => "v1",
+            V2 => "v2",
+            V3 => "v3",
+            V4 => "v4",
+        }
+    }
+}
+
+impl fmt::Display for LoaderVersion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+impl Serialize for LoaderVersion {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.as_str())
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct ProgramRow {
     pub program_id: String,
-    /// v1 | v2 | upgradeable | v4
-    pub loader: String,
+    /// v1 | v2 | v3 (upgradeable) | v4
+    pub loader: LoaderVersion,
     pub programdata: String,
     pub deploy_slot: Option<u64>,
     pub upgradeable: bool,
@@ -249,16 +281,16 @@ pub fn run(opts: &FetchOpts) -> Result<()> {
     eprintln!("fetching at finalized slot {slot}");
     let mut rows: Vec<ProgramRow> = Vec::new();
 
-    // --- upgradeable loader: metadata pass ---
+    // --- loader v3 / upgradeable: metadata pass ---
     let programs = rpc.program_accounts(
-        LOADER_UPGRADEABLE,
+        LOADER_V3,
         json!([{"dataSize": UPGRADEABLE_PROGRAM_LEN}]),
         None,
     )?;
     eprintln!("upgradeable Program accounts: {}", programs.len());
     let tag3 = bs58::encode([3u8, 0, 0, 0]).into_string();
     let headers = rpc.program_accounts(
-        LOADER_UPGRADEABLE,
+        LOADER_V3,
         json!([{"memcmp": {"offset": 0, "bytes": tag3}}]),
         Some((0, PROGRAMDATA_HEADER_LEN)),
     )?;
@@ -276,7 +308,7 @@ pub fn run(opts: &FetchOpts) -> Result<()> {
         let row = match header_by_addr.get(&pd) {
             Some((deploy_slot, auth)) => ProgramRow {
                 program_id: program_id.clone(),
-                loader: "upgradeable".into(),
+                loader: LoaderVersion::V3,
                 programdata: pd,
                 deploy_slot: Some(*deploy_slot),
                 upgradeable: auth.is_some(),
@@ -288,7 +320,7 @@ pub fn run(opts: &FetchOpts) -> Result<()> {
             },
             None => ProgramRow {
                 program_id: program_id.clone(),
-                loader: "upgradeable".into(),
+                loader: LoaderVersion::V3,
                 programdata: pd,
                 deploy_slot: None,
                 upgradeable: false,
@@ -305,7 +337,7 @@ pub fn run(opts: &FetchOpts) -> Result<()> {
         rows.push(row);
     }
 
-    // --- upgradeable loader: ELF pass (batched) ---
+    // --- loader v3 / upgradeable: ELF pass (batched) ---
     if !opts.skip_elfs {
         for (n, chunk) in upgradeable_idx.chunks(opts.batch.clamp(1, 100)).enumerate() {
             // Skip already-downloaded ELFs, but still record their hash.
@@ -350,9 +382,12 @@ pub fn run(opts: &FetchOpts) -> Result<()> {
     }
 
     // --- loader v1 / v2: data is the ELF, immutable ---
-    for (loader_id, label) in [(LOADER_V1, "v1"), (LOADER_V2, "v2")] {
+    for (loader_id, version) in [
+        (LOADER_V1, LoaderVersion::V1),
+        (LOADER_V2, LoaderVersion::V2),
+    ] {
         let accts = rpc.program_accounts(loader_id, json!([]), None)?;
-        eprintln!("{label} accounts: {}", accts.len());
+        eprintln!("{version} accounts: {}", accts.len());
         for (program_id, data, executable) in accts {
             if !executable {
                 continue;
@@ -365,7 +400,7 @@ pub fn run(opts: &FetchOpts) -> Result<()> {
             };
             rows.push(ProgramRow {
                 program_id,
-                loader: label.into(),
+                loader: version,
                 programdata: String::new(),
                 deploy_slot: None,
                 upgradeable: false,
@@ -404,7 +439,7 @@ pub fn run(opts: &FetchOpts) -> Result<()> {
         };
         rows.push(ProgramRow {
             program_id,
-            loader: "v4".into(),
+            loader: LoaderVersion::V4,
             programdata: if finalized {
                 key.clone()
             } else {
